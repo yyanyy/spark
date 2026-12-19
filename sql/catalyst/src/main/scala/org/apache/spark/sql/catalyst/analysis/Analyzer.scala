@@ -3475,6 +3475,17 @@ class Analyzer(
           }
           s.copy(order = newSortOrder, child = f.copy(child = newChild))
         })
+
+      // The same operators before their expressions are resolved, e.g. by type coercion.
+      case u @ UnresolvedHaving(cond, agg: Aggregate) if agg.resolved && !cond.resolved =>
+        markTriedBeforeTypeCoercion(u, agg)
+      case f @ Filter(cond, agg: Aggregate) if agg.resolved && !cond.resolved =>
+        markTriedBeforeTypeCoercion(f, agg)
+      case s @ Sort(_, _, agg: Aggregate, _) if agg.resolved && !s.order.forall(_.resolved) =>
+        markTriedBeforeTypeCoercion(s, agg)
+      case s @ Sort(_, _, Filter(cond, agg: Aggregate), _)
+          if agg.resolved && cond.resolved && !s.order.forall(_.resolved) =>
+        markTriedBeforeTypeCoercion(s, agg)
     }
 
     /**
@@ -3567,6 +3578,59 @@ class Analyzer(
       val tried = t.copy(hasTried = true)
       tried.copyTagsFrom(t)
       tried
+    }
+
+    /**
+     * Marks a `TempResolvedColumn` in the expressions of `plan` over `agg` as tried before type
+     * coercion rewrites the expressions for the type of the column, if its name re-resolves to a
+     * SELECT list alias, an outer reference or a variable of a different type. `ResolveReferences`
+     * then re-resolves the column before type coercion. This only makes earlier the decision that
+     * `buildAggExprList` makes once the expressions are resolved, and only where type coercion
+     * cannot change it: the column is not under an aggregate or unresolved function, and it
+     * references input attributes that no grouping expression and no SELECT list expression outside
+     * an aggregate references.
+     */
+    private def markTriedBeforeTypeCoercion(plan: LogicalPlan, agg: Aggregate): LogicalPlan = {
+      lazy val groupedOrSelected = {
+        // With grouping sets, `agg` groups by the output of an `Expand`. The aliases below it hold
+        // the grouping expressions over the columns that a `TempResolvedColumn` refers to.
+        val expandAliases = agg.child match {
+          case Expand(_, _, Project(projectList, _)) => projectList.filter(_.isInstanceOf[Alias])
+          case _ => Nil
+        }
+        AttributeSet(agg.groupingExpressions ++ expandAliases) ++
+          AttributeSet(agg.aggregateExpressions.flatMap(referencesOutsideAggregates))
+      }
+      def reResolvesToOtherType(t: TempResolvedColumn): Boolean = try {
+        val target = resolveExpressionByPlanOutput(markTried(t), agg, includeLastResort = true)
+        target.resolved && !target.containsPattern(TEMP_RESOLVED_COLUMN) &&
+          !DataTypeUtils.sameType(target.dataType, t.dataType)
+      } catch {
+        case _: AnalysisException => false
+      }
+      def mark(e: Expression): Expression = e match {
+        case _ if !e.containsPattern(TEMP_RESOLVED_COLUMN) => e
+        // An unresolved function, or a JSON constructor that a function can own, may still turn
+        // into an aggregate function.
+        case _: AggregateExpression | _: UnresolvedFunction | _: UnresolvedJsonConstructor => e
+        case t: TempResolvedColumn =>
+          // `buildAggExprList` keeps a column without attributes, such as a field of NULL.
+          val refs = t.child.references
+          if (!t.hasTried && refs.nonEmpty && refs.intersect(groupedOrSelected).isEmpty &&
+              reResolvesToOtherType(t)) {
+            withOrigin(t.origin)(markTried(t))
+          } else {
+            t
+          }
+        case other => other.mapChildren(mark)
+      }
+      plan.mapExpressions(mark)
+    }
+
+    private def referencesOutsideAggregates(e: Expression): Seq[Attribute] = e match {
+      case _: AggregateExpression => Nil
+      case a: Attribute => Seq(a)
+      case other => other.children.flatMap(referencesOutsideAggregates)
     }
 
     def resolveOperatorWithAggregate(

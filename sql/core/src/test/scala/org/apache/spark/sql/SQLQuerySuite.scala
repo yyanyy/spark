@@ -5772,6 +5772,227 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
       }
     }
   }
+
+  // In tests, tentative mode would resolve the queries below with the single-pass analyzer, so the
+  // tests pin the fixed-point analyzer, which production uses.
+  private def withFixedPointAnalyzer(f: => Unit): Unit = withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false")(f)
+
+  // avg(score) by id: 1 -> 2.4, 2 -> 2.6, 3 -> 2.5, 4 -> 1.5. max(score) by id: 3, 3, 3, 2.
+  private def withScores(f: => Unit): Unit = withTempView("scores") {
+    sql(
+      """CREATE TEMPORARY VIEW scores AS SELECT * FROM VALUES
+        |  (1, 2), (1, 2), (1, 2), (1, 3), (1, 3), (2, 2), (2, 2), (2, 3), (2, 3), (2, 3),
+        |  (3, 2), (3, 3), (4, 1), (4, 2) AS scores(id, score)""".stripMargin)
+    f
+  }
+
+  test("HAVING compares a numeric alias that shadows an integral column with the alias type") {
+    withFixedPointAnalyzer {
+      withScores {
+        val query = "SELECT id, avg(score) AS score FROM scores GROUP BY id HAVING"
+        checkAnswer(sql(s"$query score >= 2.3"), Row(1, 2.4) :: Row(2, 2.6) :: Row(3, 2.5) :: Nil)
+        checkAnswer(sql(s"$query score >= 2.5"), Row(2, 2.6) :: Row(3, 2.5) :: Nil)
+        checkAnswer(sql(s"$query score <= 2.5"), Row(1, 2.4) :: Row(3, 2.5) :: Row(4, 1.5) :: Nil)
+        checkAnswer(sql(s"$query score = 2.5"), Row(3, 2.5))
+        // The same name inside an aggregate function refers to the column.
+        checkAnswer(
+          sql(s"$query max(score) > 2 AND score >= 2.3"),
+          Row(1, 2.4) :: Row(2, 2.6) :: Row(3, 2.5) :: Nil)
+        checkAnswer(
+          sql(
+            """SELECT id, avg(score) AS score
+              |FROM (SELECT id, CAST(score AS BIGINT) AS score FROM scores)
+              |GROUP BY id HAVING score >= 2.3""".stripMargin),
+          Row(1, 2.4) :: Row(2, 2.6) :: Row(3, 2.5) :: Nil)
+      }
+    }
+  }
+
+  test("HAVING compares a datetime alias that shadows a column of another datetime type with " +
+      "the alias type") {
+    withFixedPointAnalyzer {
+      withTempView("events") {
+        sql(
+          """CREATE TEMPORARY VIEW events AS SELECT * FROM VALUES
+            |  (1, DATE'2024-01-01', TIMESTAMP'2024-01-01 06:00:00'),
+            |  (2, DATE'2024-01-01', TIMESTAMP'2024-01-01 18:00:00') AS events(id, event_date, ts)
+            |""".stripMargin)
+        val query = "SELECT id, max(ts) AS event_date FROM events GROUP BY id HAVING event_date"
+        checkAnswer(
+          sql(s"$query >= '2024-01-01 12:00:00'"),
+          Row(2, Timestamp.valueOf("2024-01-01 18:00:00")))
+        checkAnswer(
+          sql(s"$query < '2024-01-01 12:00:00'"),
+          Row(1, Timestamp.valueOf("2024-01-01 06:00:00")))
+        // A TIMESTAMP column shadowed by a DATE alias.
+        checkAnswer(
+          sql("SELECT id, max(event_date) AS ts FROM events GROUP BY id " +
+            "HAVING ts >= '2024-01-01 12:00:00'"),
+          Row(1, Date.valueOf("2024-01-01")) :: Row(2, Date.valueOf("2024-01-01")) :: Nil)
+      }
+    }
+  }
+
+  test("HAVING compares an alias that needs type coercion itself and shadows an integral column " +
+      "with the alias type") {
+    withFixedPointAnalyzer {
+      withScores {
+        // The aggregate is only resolved after the type coercion of its own alias.
+        checkAnswer(
+          sql("SELECT id, sum(score) / count(score) AS score FROM scores GROUP BY id " +
+            "HAVING score >= 2.5"),
+          Row(2, 2.6) :: Row(3, 2.5) :: Nil)
+        checkAnswer(
+          sql("SELECT id, round(stddev(score), 2) AS score FROM scores GROUP BY id " +
+            "HAVING score > 0.6"),
+          Row(3, 0.71) :: Row(4, 0.71) :: Nil)
+      }
+    }
+  }
+
+  test("HAVING over ROLLUP compares a numeric alias that shadows an integral column with the " +
+      "alias type") {
+    withFixedPointAnalyzer {
+      withScores {
+        checkAnswer(
+          sql("SELECT id, avg(score) AS score FROM scores GROUP BY ROLLUP(id) HAVING score >= 2.3"),
+          Row(1, 2.4) :: Row(2, 2.6) :: Row(3, 2.5) :: Row(null, 33.0 / 14) :: Nil)
+        // A grouping column still refers to the column.
+        checkAnswer(
+          sql("SELECT id, avg(score) AS score FROM scores GROUP BY ROLLUP(id) HAVING id >= 2.5"),
+          Row(3, 2.5) :: Row(4, 1.5) :: Nil)
+      }
+    }
+  }
+
+  test("HAVING without GROUP BY compares a numeric alias that shadows an integral column with " +
+      "the alias type") {
+    withFixedPointAnalyzer {
+      withScores {
+        checkAnswer(
+          sql("SELECT avg(score) AS score FROM scores HAVING score >= 2.3"),
+          Row(33.0 / 14))
+        checkAnswer(sql("SELECT avg(score) AS score FROM scores HAVING score < 2.3"), Nil)
+      }
+    }
+  }
+
+  test("HAVING compares an outer reference that replaces an ungrouped column with the outer type") {
+    withFixedPointAnalyzer {
+      withScores {
+        // `score` is not a grouping column of the subquery, so it refers to the outer column.
+        val query = "SELECT o.id FROM VALUES (1, 2.4D), (2, 2.6D), (3, 3.4D) AS o(id, score) " +
+          "WHERE EXISTS (SELECT 1 FROM scores GROUP BY scores.id HAVING score"
+        checkAnswer(sql(s"$query >= 2.3)"), Row(1) :: Row(2) :: Row(3) :: Nil)
+        checkAnswer(sql(s"$query <= 2.5)"), Row(1))
+      }
+    }
+  }
+
+  test("HAVING compares a session variable that replaces an ungrouped column with the " +
+      "variable type") {
+    withFixedPointAnalyzer {
+      withScores {
+        withSessionVariable("score") {
+          // `score` is not a grouping column, so it refers to the session variable.
+          sql("DECLARE VARIABLE score DOUBLE DEFAULT 2.4")
+          checkAnswer(
+            sql("SELECT id FROM scores GROUP BY id HAVING score >= 2.3"),
+            Row(1) :: Row(2) :: Row(3) :: Row(4) :: Nil)
+          checkAnswer(sql("SELECT id FROM scores GROUP BY id HAVING score <= 2.3"), Nil)
+        }
+      }
+    }
+  }
+
+  test("ORDER BY over an aggregate compares a session variable that replaces an ungrouped " +
+      "column with the variable type") {
+    withFixedPointAnalyzer {
+      withScores {
+        withSessionVariable("score") {
+          // `score` is not a grouping column, so it refers to the session variable.
+          sql("DECLARE VARIABLE score DOUBLE DEFAULT 2.4")
+          val orderBy = "ORDER BY CASE WHEN score >= 2.3 THEN id ELSE -id END"
+          checkAnswer(
+            sql(s"SELECT id FROM scores GROUP BY id $orderBy"),
+            Row(1) :: Row(2) :: Row(3) :: Row(4) :: Nil)
+          checkAnswer(
+            sql(s"SELECT id FROM scores GROUP BY id HAVING id > 0 $orderBy"),
+            Row(1) :: Row(2) :: Row(3) :: Row(4) :: Nil)
+        }
+      }
+    }
+  }
+
+  test("A DataFrame filter over an aggregate compares a session variable that replaces an " +
+      "ungrouped column with the variable type") {
+    withFixedPointAnalyzer {
+      withScores {
+        withSessionVariable("score") {
+          // `score` is neither a grouping column nor an output column of the aggregate, so it
+          // refers to the session variable.
+          sql("DECLARE VARIABLE score DOUBLE DEFAULT 0.5")
+          checkAnswer(
+            spark.table("scores").groupBy("id").count().filter("count * score >= 2"),
+            Row(1, 5) :: Row(2, 5) :: Nil)
+        }
+      }
+    }
+  }
+
+  test("HAVING keeps the results of same-typed aliases, grouping columns and explicit casts") {
+    withFixedPointAnalyzer {
+      withScores {
+        // An alias of the same type as the column.
+        checkAnswer(
+          sql("SELECT id, max(score) AS score FROM scores GROUP BY id HAVING score > 2.5"),
+          Row(1, 3) :: Row(2, 3) :: Row(3, 3) :: Nil)
+        // A grouping column takes precedence over a SELECT list alias of the same name.
+        checkAnswer(
+          sql("SELECT id, -avg(score) AS score FROM scores GROUP BY id, score HAVING score >= 2.5"),
+          Row(1, -3.0) :: Row(2, -3.0) :: Row(3, -3.0) :: Nil)
+        // An explicit cast of the alias.
+        checkAnswer(
+          sql("SELECT id, avg(score) AS score FROM scores GROUP BY id " +
+            "HAVING CAST(score AS INT) = 2"),
+          Row(1, 2.4) :: Row(2, 2.6) :: Row(3, 2.5) :: Nil)
+      }
+    }
+  }
+
+  test("HAVING and ORDER BY over an aggregate keep the error for an ungrouped column that " +
+      "nothing replaces") {
+    withFixedPointAnalyzer {
+      withScores {
+        checkError(
+          exception = intercept[AnalysisException] {
+            sql("SELECT id FROM scores GROUP BY id HAVING score >= 2.3")
+          },
+          condition = "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+          parameters = Map("objectName" -> "`score`", "proposal" -> "`id`"),
+          context = ExpectedContext(fragment = "score", start = 41, stop = 45))
+        checkError(
+          exception = intercept[AnalysisException] {
+            sql("SELECT id FROM scores GROUP BY id ORDER BY score + 0.5")
+          },
+          condition = "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+          parameters = Map("objectName" -> "`score`", "proposal" -> "`id`"),
+          context = ExpectedContext(fragment = "score", start = 43, stop = 47))
+        // An ambiguous alias does not replace the column either.
+        checkError(
+          exception = intercept[AnalysisException] {
+            sql("SELECT id, avg(score) AS score, max(score) AS score FROM scores GROUP BY id " +
+              "HAVING score >= 2.3")
+          },
+          condition = "AMBIGUOUS_REFERENCE",
+          parameters = Map("name" -> "`score`", "referenceNames" -> "[`score`, `score`]"),
+          context = ExpectedContext(fragment = "score", start = 83, stop = 87))
+      }
+    }
+  }
 }
 
 case class Foo(bar: Option[String])
